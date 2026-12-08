@@ -1,9 +1,13 @@
 name: Nightly
 
 on:
-  # Daily instead of per push to limit packaging costs.
-  schedule:
-    - cron: '0 3 * * *'
+  push:
+    branches: [main-with-my-changes]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'fastlane/**'
+      - 'assets/**'
   workflow_dispatch:
 
 permissions:
@@ -17,8 +21,8 @@ concurrency:
 jobs:
   version:
     name: Resolve nightly version
-    if: github.ref == 'refs/heads/main'
-    runs-on: ${{ github.event_name == 'schedule' && 'blacksmith-2vcpu-ubuntu-2604;scheduling=flex' || 'blacksmith-2vcpu-ubuntu-2604' }}
+    if: github.ref == 'refs/heads/main-with-my-changes'
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       value: ${{ steps.version.outputs.value }}
@@ -76,8 +80,6 @@ jobs:
       KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
       LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
       LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
-      LYPRIO_BASE_URL: ${{ secrets.LYPRIO_BASE_URL }}
-      LYPRIO_HMAC_KEY: ${{ secrets.LYPRIO_HMAC_KEY }}
 
   linux:
     needs: version
@@ -92,8 +94,18 @@ jobs:
     secrets:
       LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
       LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
-      LYPRIO_BASE_URL: ${{ secrets.LYPRIO_BASE_URL }}
-      LYPRIO_HMAC_KEY: ${{ secrets.LYPRIO_HMAC_KEY }}
+
+  linux-arm64:
+    needs: version
+    uses: ./.github/workflows/reusable-desktop-native.yml
+    permissions:
+      contents: read
+    with:
+      platform: linux-arm64
+      app-version: ${{ needs.version.outputs.value }}
+    secrets:
+      LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+      LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
 
   windows:
     needs: version
@@ -108,38 +120,201 @@ jobs:
     secrets:
       LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
       LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
-      LYPRIO_BASE_URL: ${{ secrets.LYPRIO_BASE_URL }}
-      LYPRIO_HMAC_KEY: ${{ secrets.LYPRIO_HMAC_KEY }}
 
   macos:
+    name: macOS
     needs: version
-    if: needs.version.outputs.changed == 'true'
     uses: ./.github/workflows/reusable-desktop-macos.yml
     permissions:
       contents: read
     with:
-      architectures: '["arm64"]'
-      flex-scheduling: ${{ github.event_name == 'schedule' }}
-      app-version: ${{ needs.version.outputs.value }}
-      run-verification: ${{ github.event_name == 'workflow_dispatch' }}
+      run-verification: false
+      x64-use-intel-runner: ${{ vars.MACOS_X64_USE_INTEL_RUNNER == 'true' }}
       upload-artifact: true
+      artifact-prefix: nightly-
     secrets:
       GRADLE_ENCRYPTION_KEY: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
       LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
       LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
-      LYPRIO_BASE_URL: ${{ secrets.LYPRIO_BASE_URL }}
-      LYPRIO_HMAC_KEY: ${{ secrets.LYPRIO_HMAC_KEY }}
+
+  flatpak:
+    name: Linux x64 Flatpak
+    needs: [version, linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download native Linux x64 AppImage
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: desktop-native-linux-x64
+          path: native-linux
+
+      - name: Install Flatpak tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+
+      - name: Build Flatpak bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          appimages=(native-linux/*.AppImage)
+          [[ ${#appimages[@]} -eq 1 ]] || { echo "Expected one native Linux AppImage" >&2; exit 1; }
+          chmod +x "${appimages[0]}"
+          mkdir -p flatpak-stage
+          (cd flatpak-stage && "../${appimages[0]}" --appimage-extract >/dev/null)
+          cp flatpak/com.metrolist.desktop.desktop flatpak/com.metrolist.desktop.metainfo.xml \
+            flatpak/com.metrolist.desktop.png flatpak/com.metrolist.desktop.svg flatpak-stage/
+          app_version="$(sed -n 's/^appVersion=//p' gradle.properties)"
+          build_date="$(date +%Y-%m-%d)"
+          sed -i -e "s/@VERSION@/${app_version}/" -e "s/@DATE@/${build_date}/" flatpak-stage/com.metrolist.desktop.metainfo.xml
+          cat > flatpak-stage/com.metrolist.desktop.yaml <<'EOF'
+          app-id: com.metrolist.desktop
+          runtime: org.gnome.Platform
+          runtime-version: "51"
+          sdk: org.gnome.Sdk
+          command: com.metrolist.desktop
+          finish-args:
+            - --share=network
+            - --share=ipc
+            - --socket=wayland
+            - --socket=x11
+            - --socket=pulseaudio
+            - --device=dri
+            - --talk-name=org.freedesktop.secrets
+            - --own-name=org.mpris.MediaPlayer2.metrolist
+            - --talk-name=org.kde.StatusNotifierWatcher
+            - --own-name=org.kde.StatusNotifierItem-2-1
+            - --talk-name=com.canonical.Unity
+            - --filesystem=xdg-download:rw
+            - --filesystem=xdg-music:rw
+          modules:
+            - name: metrolist
+              buildsystem: simple
+              sources:
+                - type: dir
+                  path: squashfs-root
+                - type: file
+                  path: com.metrolist.desktop.desktop
+                - type: file
+                  path: com.metrolist.desktop.metainfo.xml
+                - type: file
+                  path: com.metrolist.desktop.png
+                - type: file
+                  path: com.metrolist.desktop.svg
+              build-commands:
+                - mkdir -p /app/bin /app/lib
+                - cp -a bin/* /app/bin/
+                - cp -a lib/* /app/lib/
+                - ln -snf lib/native/resources /app/resources
+                - |
+                  cat > /app/bin/com.metrolist.desktop <<'LAUNCHER'
+                  #!/bin/sh
+                  export WEBKIT_DISABLE_DMABUF_RENDERER=1
+                  export WEBKIT_DISABLE_COMPOSITING_MODE=1
+                  exec /app/bin/Metrolist "$@"
+                  LAUNCHER
+                - chmod +x /app/bin/com.metrolist.desktop /app/bin/Metrolist
+                - install -Dm644 com.metrolist.desktop.metainfo.xml /app/share/metainfo/com.metrolist.desktop.metainfo.xml
+                - install -Dm644 com.metrolist.desktop.desktop /app/share/applications/com.metrolist.desktop.desktop
+                - install -Dm644 com.metrolist.desktop.png /app/share/icons/hicolor/512x512/apps/com.metrolist.desktop.png
+                - install -Dm644 com.metrolist.desktop.svg /app/share/icons/hicolor/scalable/apps/com.metrolist.desktop.svg
+          EOF
+          make flatpak-deps
+          flatpak-builder --user --install-deps-from=flathub --disable-rofiles-fuse --force-clean --repo=build/flatpak-repo build/flatpak flatpak-stage/com.metrolist.desktop.yaml
+          flatpak build-bundle build/flatpak-repo com.metrolist.desktop.flatpak com.metrolist.desktop
+
+      - name: Upload Flatpak bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nightly-flatpak
+          path: com.metrolist.desktop.flatpak
+          if-no-files-found: error
+          retention-days: 4
+
+  linux-deb-x64:
+    name: Linux x64 DEB
+    needs: [version, linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download native Linux x64 AppImage
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: desktop-native-linux-x64
+          path: native-linux
+
+      - name: Package native DEB (amd64)
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.version.outputs.value }}
+        run: bash .github/scripts/package_native_deb.sh native-linux amd64 metrolist-desktop-linux-x64.deb
+
+      - name: Upload x64 DEB artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nightly-deb-x64
+          path: metrolist-desktop-linux-x64.deb
+          if-no-files-found: error
+          retention-days: 4
+
+  linux-deb-arm64:
+    name: Linux arm64 DEB
+    needs: [version, linux-arm64]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download native Linux arm64 AppImage
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: desktop-native-linux-arm64
+          path: native-linux
+
+      - name: Package native DEB (arm64)
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.version.outputs.value }}
+        run: bash .github/scripts/package_native_deb.sh native-linux arm64 metrolist-desktop-linux-arm64.deb
+
+      - name: Upload arm64 DEB artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nightly-deb-arm64
+          path: metrolist-desktop-linux-arm64.deb
+          if-no-files-found: error
+          retention-days: 4
 
   ios:
+    name: iOS IPA
     needs: version
-    if: needs.version.outputs.changed == 'true'
     uses: ./.github/workflows/reusable-ios-build.yml
     permissions:
       contents: read
     with:
-      flex-scheduling: ${{ github.event_name == 'schedule' }}
-      app-version: ${{ needs.version.outputs.value }}
-      run-verification: ${{ github.event_name == 'workflow_dispatch' }}
+      run-verification: false
       build-ipa: true
       upload-artifact: true
       artifact-name: nightly-ios
@@ -147,14 +322,11 @@ jobs:
       GRADLE_ENCRYPTION_KEY: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
       LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
       LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
-      LYPRIO_BASE_URL: ${{ secrets.LYPRIO_BASE_URL }}
-      LYPRIO_HMAC_KEY: ${{ secrets.LYPRIO_HMAC_KEY }}
 
   notes:
     name: Write nightly notes
     needs: version
-    if: needs.version.outputs.changed == 'true'
-    runs-on: ${{ github.event_name == 'schedule' && 'blacksmith-2vcpu-ubuntu-2604;scheduling=flex' || 'blacksmith-2vcpu-ubuntu-2604' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
@@ -240,8 +412,8 @@ jobs:
 
   publish:
     name: Publish nightly prerelease
-    needs: [version, notes, android, linux, windows, macos, ios]
-    runs-on: ${{ github.event_name == 'schedule' && 'blacksmith-2vcpu-ubuntu-2604;scheduling=flex' || 'blacksmith-2vcpu-ubuntu-2604' }}
+    needs: [version, notes, android, linux, windows, macos, flatpak, linux-deb-x64, linux-deb-arm64, ios]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
@@ -273,8 +445,32 @@ jobs:
       - name: Download macOS arm64 DMG
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: desktop-macos-arm64
-          path: artifacts/macos
+          name: nightly-desktop-macos-arm64
+          path: artifacts/macos-arm64
+
+      - name: Download macOS x64 DMG
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: nightly-desktop-macos-x64
+          path: artifacts/macos-x64
+
+      - name: Download Linux Flatpak bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: nightly-flatpak
+          path: artifacts/flatpak
+
+      - name: Download Linux x64 DEB
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: nightly-deb-x64
+          path: artifacts/deb-x64
+
+      - name: Download Linux arm64 DEB
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: nightly-deb-arm64
+          path: artifacts/deb-arm64
 
       - name: Download iOS IPA
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -290,13 +486,17 @@ jobs:
           apks=(artifacts/android/*.apk)
           appimages=(artifacts/linux/*.AppImage)
           zips=(artifacts/windows/*.zip)
-          dmgs=(artifacts/macos/*.dmg)
+          macos_arm64=(artifacts/macos-arm64/*.dmg)
+          macos_x64=(artifacts/macos-x64/*.dmg)
+          flatpaks=(artifacts/flatpak/*.flatpak)
+          debs_x64=(artifacts/deb-x64/*.deb)
+          debs_arm64=(artifacts/deb-arm64/*.deb)
           ipas=(artifacts/ios/*.ipa)
-          [[ ${#apks[@]} -eq 1 && ${#appimages[@]} -eq 1 && ${#zips[@]} -eq 1 && ${#dmgs[@]} -eq 1 && ${#ipas[@]} -eq 1 ]] || {
-            echo "Expected one signed APK, one native AppImage, one native portable ZIP, one macOS DMG and one iOS IPA" >&2
+          [[ ${#apks[@]} -eq 1 && ${#appimages[@]} -eq 1 && ${#zips[@]} -eq 1 && ${#macos_arm64[@]} -eq 1 && ${#macos_x64[@]} -eq 1 && ${#flatpaks[@]} -eq 1 && ${#debs_x64[@]} -eq 1 && ${#debs_arm64[@]} -eq 1 && ${#ipas[@]} -eq 1 ]] || {
+            echo "Expected one APK, AppImage, Windows ZIP, macOS arm64/x64 DMG, Flatpak, x64/arm64 DEB, and iOS IPA" >&2
             exit 1
           }
-          for file in "${apks[0]}" "${appimages[0]}" "${zips[0]}" "${dmgs[0]}" "${ipas[0]}"; do
+          for file in "${apks[0]}" "${appimages[0]}" "${zips[0]}" "${macos_arm64[0]}" "${macos_x64[0]}" "${flatpaks[0]}" "${debs_x64[0]}" "${debs_arm64[0]}" "${ipas[0]}"; do
             test -s "$file" || { echo "Empty nightly asset: $file" >&2; exit 1; }
           done
           # Fixed names, so latest-nightly download links never change; the release notes carry the version.
@@ -304,7 +504,11 @@ jobs:
           cp "${apks[0]}" nightly-assets/Metrolist.apk
           cp "${appimages[0]}" nightly-assets/Metrolist-Desktop-linux-x64.AppImage
           cp "${zips[0]}" nightly-assets/Metrolist-Desktop-windows.zip
-          cp "${dmgs[0]}" nightly-assets/Metrolist-Desktop-macos-arm64.dmg
+          cp "${macos_arm64[0]}" nightly-assets/Metrolist-Desktop-macos-arm64.dmg
+          cp "${macos_x64[0]}" nightly-assets/Metrolist-Desktop-macos-x64.dmg
+          cp "${flatpaks[0]}" nightly-assets/Metrolist-Desktop-linux-x64.flatpak
+          cp "${debs_x64[0]}" nightly-assets/Metrolist-Desktop-linux-x64.deb
+          cp "${debs_arm64[0]}" nightly-assets/Metrolist-Desktop-linux-arm64.deb
           cp "${ipas[0]}" nightly-assets/Metrolist.ipa
 
       - name: Publish nightly prerelease

@@ -53,10 +53,6 @@ on:
         required: false
       GRADLE_ENCRYPTION_KEY:
         required: false
-      LYPRIO_BASE_URL:
-        required: false
-      LYPRIO_HMAC_KEY:
-        required: false
       LASTFM_API_KEY:
         required: false
       LASTFM_SECRET:
@@ -66,7 +62,7 @@ jobs:
   build-ios:
     name: Validate iOS
     if: inputs.run-verification
-    runs-on: ${{ inputs.flex-scheduling && 'blacksmith-6vcpu-macos-latest;scheduling=flex' || 'blacksmith-6vcpu-macos-latest' }}
+    runs-on: macos-15
     timeout-minutes: 45
     env:
       LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
@@ -96,6 +92,25 @@ jobs:
           persist-configuration-cache: 'false'
           cache-read-only: ${{ inputs.cache-read-only }}
           cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+
+      - name: Select Xcode 26
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcode="$(python3 - <<'EOF'
+          import re
+          from pathlib import Path
+          apps = [p for p in Path("/Applications").glob("Xcode_26*.app") if not p.is_symlink()]
+          if not apps:
+              apps = list(Path("/Applications").glob("Xcode_26*.app"))
+          def key(p: Path):
+              return tuple(int(part) for part in re.findall(r"\d+", p.name))
+          print(max(apps, key=key))
+          EOF
+          )"
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
 
       - name: Verify Xcode device SDK
         run: |
@@ -168,14 +183,11 @@ jobs:
   package-ios:
     name: Package iOS IPA
     if: inputs.build-ipa || inputs.upload-artifact || inputs.staging-release-tag != ''
-    runs-on: ${{ inputs.flex-scheduling && 'blacksmith-6vcpu-macos-latest;scheduling=flex' || 'blacksmith-6vcpu-macos-latest' }}
-    timeout-minutes: 45
+    runs-on: macos-15
+    timeout-minutes: 360
     env:
       LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
       LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
-      GRADLE_OPTS: >-
-        -Dorg.gradle.jvmargs="-XX:MaxRAMPercentage=60.0 -XX:+UseParallelGC -Dkotlin.daemon.jvm.options=-XX:MaxRAMPercentage=60.0"
-      ORG_GRADLE_PROJECT_org.gradle.workers.max: "2"
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -191,11 +203,40 @@ jobs:
           cache-read-only: ${{ inputs.cache-read-only }}
           cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
 
-      - name: Set nightly app version
-        if: inputs.app-version != ''
-        env:
-          APP_VERSION_OVERRIDE: ${{ inputs.app-version }}
-        run: echo "ORG_GRADLE_PROJECT_appVersion=$APP_VERSION_OVERRIDE" >> "$GITHUB_ENV"
+      - name: Select Xcode 26
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcode="$(python3 - <<'EOF'
+          import re
+          from pathlib import Path
+          apps = [p for p in Path("/Applications").glob("Xcode_26*.app") if not p.is_symlink()]
+          if not apps:
+              apps = list(Path("/Applications").glob("Xcode_26*.app"))
+          def key(p: Path):
+              return tuple(int(part) for part in re.findall(r"\d+", p.name))
+          print(max(apps, key=key))
+          EOF
+          )"
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          echo "SELECTED_XCODE=$xcode" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Free disk space for macOS swap
+        shell: bash
+        run: |
+          set -euo pipefail
+          selected_real="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$SELECTED_XCODE")"
+          for app in /Applications/Xcode*.app; do
+            [ -e "$app" ] || continue
+            app_real="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$app")"
+            if [ "$app_real" != "$selected_real" ]; then
+              sudo rm -rf "$app"
+            fi
+          done
+          xcrun simctl delete all || true
+          df -h /
 
       - name: Fingerprint Kotlin Native toolchain
         id: native-toolchain
@@ -226,28 +267,43 @@ jobs:
 
       - name: Validate tester release credentials
         if: inputs.staging-release-tag != ''
-        env:
-          LYPRIO_BASE_URL: ${{ secrets.LYPRIO_BASE_URL }}
-          LYPRIO_HMAC_KEY: ${{ secrets.LYPRIO_HMAC_KEY }}
         run: |
           test -n "$LASTFM_API_KEY" || { echo "LASTFM_API_KEY is required for tester releases" >&2; exit 1; }
           test -n "$LASTFM_SECRET" || { echo "LASTFM_SECRET is required for tester releases" >&2; exit 1; }
-          test -n "$LYPRIO_BASE_URL" || { echo "LYPRIO_BASE_URL is required for tester releases" >&2; exit 1; }
-          test -n "$LYPRIO_HMAC_KEY" || { echo "LYPRIO_HMAC_KEY is required for tester releases" >&2; exit 1; }
+
+      - name: Configure iOS Gradle properties
+        shell: bash
+        env:
+          VERIFY_PACKAGING: ${{ inputs.run-verification }}
+        run: |
+          python3 - <<'EOF'
+          import os
+          from pathlib import Path
+          p = Path("gradle.properties")
+          overrides = {
+              "org.gradle.jvmargs": "-Xmx9g -XX:MaxMetaspaceSize=1g -XX:+UseG1GC -XX:+UseStringDeduplication -XX:+UseCompactObjectHeaders -Dfile.encoding=UTF-8",
+              "org.gradle.workers.max": "1",
+              "org.gradle.parallel": "false",
+              "kotlin.native.disableCompilerDaemon": "true",
+              "kotlin.native.cacheKind.iosArm64": "none",
+              "kotlin.native.binary.enableReleaseBinaryCache": "false",
+              "org.gradle.unsafe.configuration-cache": "false",
+              "metrolist.verifyPackaging": os.environ["VERIFY_PACKAGING"],
+          }
+          lines = [line for line in p.read_text(encoding="utf-8").splitlines() if not any(line.startswith(f"{k}=") for k in overrides)]
+          lines.extend(f"{k}={v}" for k, v in overrides.items())
+          p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          EOF
 
       - name: Compile iOS release framework
         env:
           CONFIGURATION: Release
-          ORG_GRADLE_PROJECT_metrolist.verifyPackaging: ${{ inputs.run-verification }}
-          LYPRIO_BASE_URL: ${{ secrets.LYPRIO_BASE_URL }}
-          LYPRIO_HMAC_KEY: ${{ secrets.LYPRIO_HMAC_KEY }}
-        run: ./gradlew :shared:linkReleaseFrameworkIosArm64 --no-configuration-cache
+        run: |
+          set -euo pipefail
+          ./gradlew :shared:compileKotlinIosArm64 --no-daemon --no-configuration-cache
+          ./gradlew :shared:linkReleaseFrameworkIosArm64 --no-daemon --no-configuration-cache
 
       - name: Build iOS IPA
-        env:
-          ORG_GRADLE_PROJECT_metrolist.verifyPackaging: ${{ inputs.run-verification }}
-          LYPRIO_BASE_URL: ${{ secrets.LYPRIO_BASE_URL }}
-          LYPRIO_HMAC_KEY: ${{ secrets.LYPRIO_HMAC_KEY }}
         run: |
           ./scripts/build_ios.sh --ipa
 

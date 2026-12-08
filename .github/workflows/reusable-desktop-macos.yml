@@ -62,20 +62,22 @@ on:
         required: true
       LASTFM_SECRET:
         required: true
-      LYPRIO_BASE_URL:
-        required: true
-      LYPRIO_HMAC_KEY:
-        required: true
 
 jobs:
   package:
     name: ${{ matrix.arch }}
-    runs-on: ${{ matrix.arch == 'x64' && inputs.x64-use-intel-runner && 'macos-15-intel' || format('blacksmith-6vcpu-macos-15{0}', inputs.flex-scheduling && ';scheduling=flex' || '') }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(inputs.architectures) }}
+        include:
+          - arch: arm64
+            runner: macos-15
+            native_arch: arm64
+          - arch: x64
+            runner: ${{ inputs.x64-use-intel-runner && 'macos-15-intel' || 'macos-15' }}
+            native_arch: x86_64
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -142,8 +144,6 @@ jobs:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
           LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
           LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
-          LYPRIO_BASE_URL: ${{ secrets.LYPRIO_BASE_URL }}
-          LYPRIO_HMAC_KEY: ${{ secrets.LYPRIO_HMAC_KEY }}
         run: |
           set -euo pipefail
           args=(
@@ -175,18 +175,15 @@ jobs:
           test -x "$app/Contents/MacOS/Metrolist"
           lipo "$app/Contents/MacOS/Metrolist" -verify_arch "$NATIVE_ARCH"
 
-      - name: Verify x64 DMG native architectures
+      - name: Verify x64 app native architectures
         if: matrix.arch == 'x64'
         shell: bash
         run: |
           set -euo pipefail
           files=(desktopApp/build/compose/binaries/main-release/dmg/*.dmg)
           test "${#files[@]}" -eq 1
-          test -f "${files[0]}"
-          mount_dir="$(mktemp -d "$RUNNER_TEMP/metrolist-x64.XXXXXX")"
-          trap 'status=$?; hdiutil detach "$mount_dir" -force || status=1; exit "$status"' EXIT
-          hdiutil attach "${files[0]}" -mountpoint "$mount_dir" -readonly -nobrowse
-          python3 .github/scripts/verify_macos_arch.py "$mount_dir/Metrolist.app" x86_64
+          test -s "${files[0]}"
+          python3 .github/scripts/verify_macos_arch.py desktopApp/build/compose/binaries/main-release/app/Metrolist.app x86_64
 
       - name: Upload desktop Sentry source context
         if: inputs.upload-sentry

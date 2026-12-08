@@ -236,6 +236,7 @@ jobs:
             fi
           done
           xcrun simctl delete all || true
+          sudo rm -rf /Users/runner/Library/Android || true
           df -h /
 
       - name: Fingerprint Kotlin Native toolchain
@@ -281,7 +282,8 @@ jobs:
           from pathlib import Path
           p = Path("gradle.properties")
           overrides = {
-              "org.gradle.jvmargs": "-Xmx9g -XX:MaxMetaspaceSize=1g -XX:+UseG1GC -XX:+UseStringDeduplication -XX:+UseCompactObjectHeaders -Dfile.encoding=UTF-8",
+              "org.gradle.jvmargs": "-Xmx2g -XX:MaxMetaspaceSize=768m -XX:+UseG1GC -Dfile.encoding=UTF-8",
+              "kotlin.native.jvmArgs": "-Xmx10g -XX:+UseG1GC -XX:+UseStringDeduplication -XX:+UseCompactObjectHeaders --enable-native-access=ALL-UNNAMED",
               "org.gradle.workers.max": "1",
               "org.gradle.parallel": "false",
               "kotlin.native.disableCompilerDaemon": "true",

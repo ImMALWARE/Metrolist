@@ -78,10 +78,12 @@ import platform.AVFAudio.AVAudioSessionInterruptionOptionShouldResume
 import platform.AVFAudio.AVAudioSessionInterruptionTypeBegan
 import platform.AVFAudio.AVAudioSessionInterruptionTypeEnded
 import platform.AVFAudio.AVAudioSessionInterruptionTypeKey
+import platform.AVFAudio.AVAudioSessionModeDefault
 import platform.AVFAudio.AVAudioSessionPortDescription
 import platform.AVFAudio.AVAudioSessionRouteChangeNotification
 import platform.AVFAudio.AVAudioSessionRouteChangeReasonKey
 import platform.AVFAudio.AVAudioSessionRouteChangeReasonOldDeviceUnavailable
+import platform.AVFAudio.AVAudioSessionRouteSharingPolicyLongFormAudio
 import platform.AVFAudio.IOBufferDuration
 import platform.AVFAudio.currentRoute
 import platform.AVFAudio.outputVolume
@@ -151,6 +153,9 @@ import platform.MediaPlayer.MPNowPlayingInfoPropertyMediaType
 import platform.MediaPlayer.MPNowPlayingInfoPropertyPlaybackQueueCount
 import platform.MediaPlayer.MPNowPlayingInfoPropertyPlaybackQueueIndex
 import platform.MediaPlayer.MPNowPlayingInfoPropertyPlaybackRate
+import platform.MediaPlayer.MPNowPlayingPlaybackStatePaused
+import platform.MediaPlayer.MPNowPlayingPlaybackStatePlaying
+import platform.MediaPlayer.MPNowPlayingPlaybackStateStopped
 import platform.MediaPlayer.MPRemoteCommand
 import platform.MediaPlayer.MPRemoteCommandCenter
 import platform.MediaPlayer.MPRemoteCommandHandlerStatusCommandFailed
@@ -657,8 +662,16 @@ class MusicPlayer internal constructor(
             runCatching {
                 val session = AVAudioSession.sharedInstance()
                 // Reapplying the category to an active session can reconfigure the audio route on resume.
-                if (session.category != AVAudioSessionCategoryPlayback) {
-                    session.setCategory(AVAudioSessionCategoryPlayback, error = null)
+                if (session.category != AVAudioSessionCategoryPlayback ||
+                    session.routeSharingPolicy != AVAudioSessionRouteSharingPolicyLongFormAudio
+                ) {
+                    session.setCategory(
+                        AVAudioSessionCategoryPlayback,
+                        AVAudioSessionModeDefault,
+                        AVAudioSessionRouteSharingPolicyLongFormAudio,
+                        0UL,
+                        null,
+                    )
                 }
                 if (activate) {
                     activateAudioSession()
@@ -1209,6 +1222,7 @@ class MusicPlayer internal constructor(
         nowPlayingArtwork = null
         nowPlayingArtworkImage = null
         clearNowPlayingAnimatedArtwork(updateInfo = false)
+        MPNowPlayingInfoCenter.defaultCenter().playbackState = MPNowPlayingPlaybackStateStopped
         MPNowPlayingInfoCenter.defaultCenter().nowPlayingInfo = null
     }
 
@@ -1936,6 +1950,7 @@ class MusicPlayer internal constructor(
         nowPlayingArtwork = null
         nowPlayingArtworkImage = null
         clearNowPlayingAnimatedArtwork(updateInfo = false)
+        MPNowPlayingInfoCenter.defaultCenter().playbackState = MPNowPlayingPlaybackStateStopped
         MPNowPlayingInfoCenter.defaultCenter().nowPlayingInfo = null
         scope.cancel()
     }
@@ -2228,14 +2243,15 @@ class MusicPlayer internal constructor(
         publishedDurationMs = _duration.value
         val queueList = queue.songs.value
         val queueIndex = queue.currentIndex.value
-        MPNowPlayingInfoCenter.defaultCenter().nowPlayingInfo =
+        val activelyPlaying = _isPlaying.value && player.timeControlStatus == AVPlayerTimeControlStatusPlaying
+        val infoCenter = MPNowPlayingInfoCenter.defaultCenter()
+        infoCenter.nowPlayingInfo =
             mutableMapOf<Any?, Any?>(
                 MPMediaItemPropertyTitle to song.title,
                 MPMediaItemPropertyArtist to song.artists.joinToString { it.name },
                 MPMediaItemPropertyPlaybackDuration to _duration.value / 1000.0,
                 MPNowPlayingInfoPropertyElapsedPlaybackTime to currentPositionMs() / 1000.0,
-                MPNowPlayingInfoPropertyPlaybackRate to
-                    if (_isPlaying.value && player.timeControlStatus == AVPlayerTimeControlStatusPlaying) _playbackSpeed.value else 0f,
+                MPNowPlayingInfoPropertyPlaybackRate to if (activelyPlaying) _playbackSpeed.value else 0f,
                 MPNowPlayingInfoPropertyMediaType to 1L,
                 MPNowPlayingInfoPropertyPlaybackQueueIndex to if (queueIndex >= 0) queueIndex else 0,
                 MPNowPlayingInfoPropertyPlaybackQueueCount to queueList.size,
@@ -2244,6 +2260,7 @@ class MusicPlayer internal constructor(
                 nowPlayingArtwork?.let { put(MPMediaItemPropertyArtwork, it) }
                 nowPlayingAnimatedArtwork.forEach { (key, value) -> put(key, value) }
             }
+        infoCenter.playbackState = if (activelyPlaying) MPNowPlayingPlaybackStatePlaying else MPNowPlayingPlaybackStatePaused
     }
 
     @OptIn(BetaInteropApi::class)

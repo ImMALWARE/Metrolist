@@ -52,7 +52,7 @@ struct MetrolistApp: App {
     private func configureAppAudioSession() {
         do {
             let audioSession = AVAudioSession.sharedInstance()
-            try audioSession.setCategory(.playback, mode: .default)
+            try audioSession.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
         } catch {
             IosApplicationLogBridgeKt.logIosApplicationError(
                 tag: "AudioSession",
